@@ -13,9 +13,10 @@ FileBridge is a modern, secure, high-performance peer-to-peer file transfer web 
    - **QR Code Sharing**: Receiver renders an interactive QR code containing the session token; sender scans to pair.
 2. **Mandatory Handshake Protocol**:
    - The receiver must approve the connection request (inspecting sender name, file name, and file size) before any byte of data is transmitted.
-3. **Large File Streaming (1 GB to 10 GB+)**:
-   - Chunked streaming pipeline with 64 KB slices.
-   - Backpressure management (`bufferedAmountLowThreshold`) prevents memory leaks and browser crashes on large files.
+3. **Chunked File Transfer**:
+   - Streams adaptive chunks sized to the WebRTC data channel limit, with a safe 64 KiB fallback.
+   - Backpressure management pauses sending while the WebRTC buffer drains.
+   - The receiving browser assembles the file before download, so very large transfers require enough available memory on the receiving device.
 4. **Real-time Transfer Dashboard**:
    - Live speedometer (MB/s).
    - Time remaining (ETA countdown).

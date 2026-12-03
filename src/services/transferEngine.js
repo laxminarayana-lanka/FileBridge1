@@ -1,8 +1,11 @@
 import Peer from 'peerjs';
 
-const CHUNK_SIZE = 64 * 1024; // 64 KB per chunk (optimal for WebRTC MTU & SCTP fragmentation)
+const DEFAULT_MAX_MESSAGE_SIZE = 64 * 1024;
+const MAX_CHUNK_SIZE = 256 * 1024;
+const PACKET_HEADER_SIZE = 13;
 const BUFFERED_AMOUNT_HIGH_THRESHOLD = 4 * 1024 * 1024; // 4 MB backpressure threshold
 const BUFFERED_AMOUNT_LOW_THRESHOLD = 1024 * 1024; // 1 MB resume threshold
+const PROGRESS_INTERVAL_MS = 100;
 
 // Public global STUN and TURN relay servers for guaranteed peer connectivity across 4G/5G and NATs
 const ICE_CONFIG = {
@@ -46,6 +49,8 @@ export class FileBridgeEngine {
     this.lastSpeedCheck = Date.now();
     this.currentSpeed = 0;
     this.speedInterval = null;
+    this.resumeResolve = null;
+    this.backpressureResolve = null;
 
     // Local tab-to-tab channel
     try {
@@ -315,14 +320,10 @@ export class FileBridgeEngine {
 
   // Send raw high-speed binary buffer directly
   sendBinaryChunk(arrayBuffer) {
-    if (this.connection && this.connection.open) {
-      this.connection.send(arrayBuffer);
-    } else if (this.broadcast) {
-      this.broadcast.postMessage({
-        type: 'BINARY_ENVELOPE',
-        buffer: arrayBuffer
-      });
+    if (!this.connection?.open) {
+      throw new Error('The transfer connection closed before all data was sent.');
     }
+    this.connection.send(arrayBuffer);
   }
 
   // --- INCOMING DATA DISPATCHER ---
@@ -332,11 +333,12 @@ export class FileBridgeEngine {
       const buffer = data instanceof ArrayBuffer ? data : data.buffer;
       const view = new DataView(buffer, data.byteOffset || 0, data.byteLength || buffer.byteLength);
       
-      if (view.byteLength >= 13 && view.getUint8(0) === 0x42) {
+      if (view.byteLength >= PACKET_HEADER_SIZE && view.getUint8(0) === 0x42) {
         const chunkIndex = view.getUint32(1);
         const totalChunks = view.getUint32(5);
         const chunkLength = view.getUint32(9);
-        const rawSlice = new Uint8Array(buffer, (data.byteOffset || 0) + 13, chunkLength);
+        if (chunkLength !== view.byteLength - PACKET_HEADER_SIZE) return;
+        const rawSlice = new Uint8Array(buffer, (data.byteOffset || 0) + PACKET_HEADER_SIZE, chunkLength);
         
         this.handleReceivedBinaryChunk(chunkIndex, totalChunks, rawSlice);
         return;
@@ -370,17 +372,32 @@ export class FileBridgeEngine {
       if (data.approved) this.role = 'receiver';
       this.emit(data.approved ? 'connection_approved' : 'connection_declined');
     } else if (data.type === 'HANDSHAKE_REQUEST') {
+      const file = data.file;
+      const validFileMetadata = file &&
+        typeof file.name === 'string' &&
+        Number.isSafeInteger(file.size) &&
+        file.size >= 0 &&
+        Number.isInteger(file.chunkSize) &&
+        file.chunkSize > 0 &&
+        file.chunkSize <= MAX_CHUNK_SIZE &&
+        Number.isInteger(file.totalChunks) &&
+        file.totalChunks === Math.max(1, Math.ceil(file.size / file.chunkSize));
+      if (!validFileMetadata) {
+        this.sendPayload({ type: 'HANDSHAKE_RESPONSE', approved: false, reason: 'Invalid file transfer metadata.' });
+        return;
+      }
       this.emit('handshake_requested', {
         senderName: data.senderName,
-        file: data.file,
+        file,
         approve: () => {
           this.activeTransfer = {
-            fileName: data.file.name,
-            fileSize: data.file.size,
-            fileType: data.file.type,
-            totalChunks: data.file.totalChunks,
+            fileName: file.name,
+            fileSize: file.size,
+            fileType: file.type || 'application/octet-stream',
+            chunkSize: file.chunkSize,
+            totalChunks: file.totalChunks,
             receivedChunks: 0,
-            chunks: new Array(data.file.totalChunks),
+            chunks: new Array(file.totalChunks),
             startTime: Date.now(),
             bytesTransferred: 0
           };
@@ -416,12 +433,20 @@ export class FileBridgeEngine {
 
   // --- SENDER: INITIATE HANDSHAKE ---
   requestTransfer(file, senderName = 'Sender Device') {
-    const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+    const channelMaxMessageSize = this.connection?.dataChannel?.sctp?.maxMessageSize;
+    const maxMessageSize = Number.isFinite(channelMaxMessageSize) && channelMaxMessageSize > 0
+      ? channelMaxMessageSize
+      : DEFAULT_MAX_MESSAGE_SIZE;
+    const chunkSize = maxMessageSize > PACKET_HEADER_SIZE
+      ? Math.min(MAX_CHUNK_SIZE, maxMessageSize - PACKET_HEADER_SIZE)
+      : DEFAULT_MAX_MESSAGE_SIZE - PACKET_HEADER_SIZE;
+    const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
     this.activeTransfer = {
       file,
       fileName: file.name,
       fileSize: file.size,
       fileType: file.type || 'application/octet-stream',
+      chunkSize,
       totalChunks,
       currentChunk: 0,
       startTime: null,
@@ -435,6 +460,7 @@ export class FileBridgeEngine {
         name: file.name,
         size: file.size,
         type: file.type || 'application/octet-stream',
+        chunkSize,
         totalChunks
       }
     });
@@ -444,6 +470,15 @@ export class FileBridgeEngine {
 
   // --- SENDER: STREAMING CHUNKS DIRECTLY IN RAW BINARY WITH BACKPRESSURE ---
   async startStreaming() {
+    try {
+      await this.streamFile();
+    } catch (error) {
+      this.stopSpeedTracker();
+      this.emit('transfer_error', error);
+    }
+  }
+
+  async streamFile() {
     if (!this.activeTransfer || !this.activeTransfer.file) return;
 
     this.isPaused = false;
@@ -453,8 +488,10 @@ export class FileBridgeEngine {
     this.emit('transfer_started', this.activeTransfer);
 
     const file = this.activeTransfer.file;
+    const chunkSize = this.activeTransfer.chunkSize;
     const totalChunks = this.activeTransfer.totalChunks;
     let chunkIndex = this.activeTransfer.currentChunk || 0;
+    let lastProgressAt = 0;
 
     const dataChannel = this.connection?.dataChannel;
     if (dataChannel) {
@@ -466,27 +503,44 @@ export class FileBridgeEngine {
         await new Promise((resolve) => {
           this.resumeResolve = resolve;
         });
+        this.resumeResolve = null;
+        if (this.isCancelled) break;
       }
 
       // Hardware Flow Control / Backpressure: if socket buffer is full, wait for it to drain
       if (dataChannel && dataChannel.bufferedAmount > BUFFERED_AMOUNT_HIGH_THRESHOLD) {
-        await new Promise((resolve) => {
-          const onLow = () => {
+        await new Promise((resolve, reject) => {
+          let settled = false;
+          const finish = (error) => {
+            if (settled) return;
+            settled = true;
             dataChannel.removeEventListener('bufferedamountlow', onLow);
-            resolve();
+            dataChannel.removeEventListener('close', onClose);
+            this.backpressureResolve = null;
+            if (error) reject(error);
+            else resolve();
           };
+          const onLow = () => {
+            finish();
+          };
+          const onClose = () => finish(new Error('Connection closed while waiting to send data.'));
+          this.backpressureResolve = () => finish();
           dataChannel.addEventListener('bufferedamountlow', onLow);
+          dataChannel.addEventListener('close', onClose);
+          if (this.isCancelled || dataChannel.bufferedAmount <= BUFFERED_AMOUNT_LOW_THRESHOLD) finish();
         });
+        if (this.isCancelled) break;
       }
 
-      const start = chunkIndex * CHUNK_SIZE;
-      const end = Math.min(start + CHUNK_SIZE, file.size);
+      const start = chunkIndex * chunkSize;
+      const end = Math.min(start + chunkSize, file.size);
       const slice = file.slice(start, end);
       const sliceBuffer = await slice.arrayBuffer();
+      if (this.isCancelled) break;
 
       // Pack into 13-byte header + raw binary data (ZERO JSON overhead!)
       // [Byte 0: 0x42 (magic), Bytes 1-4: chunkIndex, Bytes 5-8: totalChunks, Bytes 9-12: length, Bytes 13+: raw bytes]
-      const packet = new Uint8Array(13 + sliceBuffer.byteLength);
+      const packet = new Uint8Array(PACKET_HEADER_SIZE + sliceBuffer.byteLength);
       packet[0] = 0x42;
       const view = new DataView(packet.buffer);
       view.setUint32(1, chunkIndex);
@@ -501,16 +555,20 @@ export class FileBridgeEngine {
       this.activeTransfer.bytesTransferred = end;
       this.bytesTransferredWindow += (end - start);
 
-      const progress = (end / file.size) * 100;
-      this.emit('transfer_progress', {
-        progress,
-        bytesTransferred: end,
-        totalBytes: file.size,
-        currentChunk: chunkIndex,
-        totalChunks,
-        speed: this.currentSpeed,
-        eta: this.calculateETA(file.size - end)
-      });
+      const now = Date.now();
+      if (now - lastProgressAt >= PROGRESS_INTERVAL_MS || chunkIndex >= totalChunks) {
+        lastProgressAt = now;
+        this.emit('transfer_progress', {
+          progress: totalChunks === 1 && file.size === 0 ? 100 : (end / file.size) * 100,
+          bytesTransferred: end,
+          totalBytes: file.size,
+          currentChunk: chunkIndex,
+          totalChunks,
+          fileName: file.name,
+          speed: this.currentSpeed,
+          eta: this.calculateETA(file.size - end)
+        });
+      }
     }
 
     if (!this.isCancelled && chunkIndex >= totalChunks) {
@@ -526,22 +584,39 @@ export class FileBridgeEngine {
   // --- RECEIVER: ASSEMBLE CHUNKS DIRECTLY FROM RAW BINARY ---
   handleReceivedBinaryChunk(index, total, rawSlice) {
     if (!this.activeTransfer) return;
+    if (
+      !Number.isInteger(index) ||
+      !Number.isInteger(total) ||
+      total !== this.activeTransfer.totalChunks ||
+      index < 0 ||
+      index >= total ||
+      !(rawSlice instanceof Uint8Array) ||
+      this.activeTransfer.chunks[index]
+    ) return;
+    const expectedLength = index === total - 1
+      ? this.activeTransfer.fileSize - index * this.activeTransfer.chunkSize
+      : this.activeTransfer.chunkSize;
+    if (rawSlice.length !== expectedLength) return;
 
     this.activeTransfer.chunks[index] = rawSlice;
     this.activeTransfer.receivedChunks++;
     this.activeTransfer.bytesTransferred += rawSlice.length;
     this.bytesTransferredWindow += rawSlice.length;
 
-    const progress = (this.activeTransfer.receivedChunks / total) * 100;
-    this.emit('transfer_progress', {
-      progress,
-      bytesTransferred: this.activeTransfer.bytesTransferred,
-      totalBytes: this.activeTransfer.fileSize,
-      currentChunk: this.activeTransfer.receivedChunks,
-      totalChunks: total,
-      speed: this.currentSpeed,
-      eta: this.calculateETA(this.activeTransfer.fileSize - this.activeTransfer.bytesTransferred)
-    });
+    const now = Date.now();
+    if (now - (this.activeTransfer.lastProgressAt || 0) >= PROGRESS_INTERVAL_MS || this.activeTransfer.receivedChunks >= total) {
+      this.activeTransfer.lastProgressAt = now;
+      this.emit('transfer_progress', {
+        progress: this.activeTransfer.fileSize === 0 ? 100 : (this.activeTransfer.bytesTransferred / this.activeTransfer.fileSize) * 100,
+        bytesTransferred: this.activeTransfer.bytesTransferred,
+        totalBytes: this.activeTransfer.fileSize,
+        currentChunk: this.activeTransfer.receivedChunks,
+        totalChunks: total,
+        fileName: this.activeTransfer.fileName,
+        speed: this.currentSpeed,
+        eta: this.calculateETA(this.activeTransfer.fileSize - this.activeTransfer.bytesTransferred)
+      });
+    }
 
     if (this.activeTransfer.receivedChunks >= total) {
       this.stopSpeedTracker();
@@ -599,6 +674,10 @@ export class FileBridgeEngine {
 
   cancelTransfer() {
     this.isCancelled = true;
+    this.resumeResolve?.();
+    this.resumeResolve = null;
+    this.backpressureResolve?.();
+    this.backpressureResolve = null;
     this.sendPayload({ type: 'CANCEL' });
     this.handleCancel();
   }
@@ -607,6 +686,10 @@ export class FileBridgeEngine {
     this.stopSpeedTracker();
     this.activeTransfer = null;
     this.isPaused = false;
+    this.resumeResolve?.();
+    this.resumeResolve = null;
+    this.backpressureResolve?.();
+    this.backpressureResolve = null;
     this.emit('transfer_cancelled');
   }
 

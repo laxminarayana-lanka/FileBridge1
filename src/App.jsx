@@ -68,6 +68,7 @@ export default function App() {
 
   const engineRef = useRef(null);
   const simulationTimerRef = useRef(null);
+  const isSimulationRef = useRef(false);
 
   // Check URL query parameters for auto-send connect (e.g. ?sendTo=FB-XXXX or ?connect=FB-XXXX)
   useEffect(() => {
@@ -169,7 +170,7 @@ export default function App() {
     });
 
     engine.on('transfer_progress', (p) => {
-      backgroundAlertService.updateTabProgress(p.progress, transferState.fileName);
+      backgroundAlertService.updateTabProgress(p.progress, p.fileName);
       setTransferState((prev) => ({
         ...prev,
         progress: p.progress,
@@ -242,6 +243,12 @@ export default function App() {
       setTransferState((prev) => ({ ...prev, isActive: false }));
     });
 
+    engine.on('transfer_error', (error) => {
+      backgroundAlertService.stopBackgroundKeepAlive();
+      setTransferState((prev) => ({ ...prev, isActive: false }));
+      setConnectionError(error?.message || 'The transfer failed. Please try again.');
+    });
+
     setHistory(historyService.getHistory());
 
     return () => {
@@ -285,7 +292,7 @@ export default function App() {
     } catch (err) {
       setIsConnecting(false);
       setConnectionError(
-        'Could not establish connection with sharing code: ' + targetId + '. Please check the code or verify both devices are online.'
+        err.message || ('Could not establish connection with sharing code: ' + targetId + '. Please check the code or verify both devices are online.')
       );
     }
   };
@@ -327,7 +334,7 @@ export default function App() {
 
   // Transfer Controls
   const handlePause = () => {
-    if (simulationTimerRef.current) {
+    if (isSimulationRef.current) {
       clearInterval(simulationTimerRef.current);
       simulationTimerRef.current = null;
       setTransferState((prev) => ({ ...prev, isPaused: true }));
@@ -337,7 +344,7 @@ export default function App() {
   };
 
   const handleResume = () => {
-    if (transferState.isActive && !simulationTimerRef.current && transferState.fileSize) {
+    if (isSimulationRef.current && transferState.isActive && !simulationTimerRef.current) {
       resumeSimulation();
       return;
     }
@@ -350,12 +357,14 @@ export default function App() {
       clearInterval(simulationTimerRef.current);
       simulationTimerRef.current = null;
     }
+    isSimulationRef.current = false;
     engineRef.current?.cancelTransfer();
     setTransferState((prev) => ({ ...prev, isActive: false }));
   };
 
   const handleReset = () => {
     backgroundAlertService.stopBackgroundKeepAlive();
+    isSimulationRef.current = false;
     setCompletionToast(null);
     setTransferState({
       isActive: false,
@@ -377,6 +386,7 @@ export default function App() {
 
   // --- SIMULATION ENGINE ---
   const handleStartSimulation = ({ fileSizeGB, networkProfile }) => {
+    isSimulationRef.current = true;
     const totalBytes = fileSizeGB * 1024 * 1024 * 1024;
     const speedMap = {
       '5g': 120 * 1024 * 1024,
@@ -424,6 +434,7 @@ export default function App() {
         transferred = totalBytes;
         clearInterval(simulationTimerRef.current);
         simulationTimerRef.current = null;
+        isSimulationRef.current = false;
 
         const duration = (Date.now() - startTime) / 1000;
         backgroundAlertService.sendCompletionAlert({
@@ -543,12 +554,12 @@ export default function App() {
             </div>
             <h3 className="text-xl font-bold text-[#1f2937]">Storage & Memory Clean</h3>
             <p className="text-xs text-[#64748b] mt-1 max-w-sm mx-auto">
-              FileBridge streams chunks directly between browsers in 64 KB slices with zero RAM buildup and zero cached cloud retention.
+              FileBridge streams chunks directly between browsers without caching files in the cloud. The receiving browser assembles the file in memory before downloading it.
             </p>
             <div className="mt-6 p-4 rounded-2xl bg-[#f8fafd] border border-[#e2e8f0] text-left space-y-2">
               <div className="flex items-center justify-between text-xs">
                 <span className="text-[#64748b]">Transfer Memory Footprint:</span>
-                <span className="font-bold text-emerald-600 font-mono">0 MB (Direct WebRTC)</span>
+                <span className="font-bold text-[#004d61] font-mono">Browser-managed</span>
               </div>
               <div className="flex items-center justify-between text-xs">
                 <span className="text-[#64748b]">Local Cache:</span>
